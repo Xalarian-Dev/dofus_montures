@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { notifications } from '@mantine/notifications';
 import { supabase } from '@/lib/supabase';
 
 export type TradeGender = 'male' | 'female';
@@ -104,11 +105,23 @@ export function useTrade(currentUserId?: string, currentRealm?: string) {
     enable: boolean
   ) => {
     if (!currentUserId) return;
+    const { error } = enable
+      ? await supabase.from('trade_listings').upsert(
+          { user_id: currentUserId, mount_id: mountId, category, gender, quantity: 1 },
+          { onConflict: 'user_id,mount_id,gender' }
+        )
+      : await supabase.from('trade_listings').delete()
+          .eq('user_id', currentUserId).eq('mount_id', mountId).eq('gender', gender);
+    // Enregistrement échoué : l'écran garde l'état réel (inchangé) et on prévient le joueur.
+    if (error) {
+      notifications.show({
+        title: 'Annonce non enregistrée',
+        message: 'Votre annonce d\'échange n\'a pas été modifiée. Vérifiez votre connexion et réessayez.',
+        color: 'red',
+      });
+      return;
+    }
     if (enable) {
-      await supabase.from('trade_listings').upsert(
-        { user_id: currentUserId, mount_id: mountId, category, gender, quantity: 1 },
-        { onConflict: 'user_id,mount_id,gender' }
-      );
       setMyListings((prev) => {
         const next = new Map(prev);
         if (!next.has(mountId)) next.set(mountId, new Set());
@@ -116,8 +129,6 @@ export function useTrade(currentUserId?: string, currentRealm?: string) {
         return next;
       });
     } else {
-      await supabase.from('trade_listings').delete()
-        .eq('user_id', currentUserId).eq('mount_id', mountId).eq('gender', gender);
       setMyListings((prev) => {
         const next = new Map(prev);
         const genders = next.get(mountId);
