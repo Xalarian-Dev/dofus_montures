@@ -8,6 +8,13 @@ const EMAIL = ['xalarian.dev', 'gmail.com'].join('@');
 
 const changelog = [
   {
+    version: '0.8',
+    date: '4 décembre 2026',
+    changes: [
+      'Sur téléphone, les pages Dragodindes, Muldos et Volkornes affichent les montures sur 2 colonnes, en cartes plus compactes : il suffit de toucher une carte pour la cocher « Fait » (et de la retoucher pour la décocher)',
+    ],
+  },
+  {
     version: '0.7',
     date: '20 novembre 2026',
     changes: [
