@@ -1,5 +1,6 @@
-import { Stack, Group, Text, Badge, Paper, SimpleGrid, Image, Divider, List, Collapse, UnstyledButton, Checkbox, Tooltip } from '@mantine/core';
-import { useState } from 'react';
+import { Stack, Group, Text, Badge, Paper, SimpleGrid, Image, Divider, List, Collapse, UnstyledButton, Checkbox, Tooltip, useMantineTheme } from '@mantine/core';
+import { useMediaQuery } from '@mantine/hooks';
+import { useState, type KeyboardEvent } from 'react';
 
 import { GenerationAchievement, MountSpecies } from '@/types/mount';
 import { useBreedingStore } from '@/store/useBreedingStore';
@@ -16,6 +17,10 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
   const setDone = useBreedingStore((state) => state.setDone);
   const [helpOpen, toggleHelp] = useHelpOpen('resume');
   const [expandedParents, setExpandedParents] = useState<Set<string>>(new Set());
+  // Téléphone (sous le breakpoint sm) : cartes compactes et carte entière cliquable.
+  // Au-dessus de sm (ordinateur, tablette), l'affichage reste identique.
+  const theme = useMantineTheme();
+  const isMobile = !useMediaQuery(`(min-width: ${theme.breakpoints.sm})`, true, { getInitialValueInEffect: false });
 
   function toggleParents(mountId: string) {
     setExpandedParents((prev) => {
@@ -114,17 +119,39 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
           </Group>
           <Divider color="gray.2" mb="xs" />
 
-          <SimpleGrid cols={{ base: 1, sm: 2, xl: 3 }} spacing="sm">
+          <SimpleGrid cols={{ base: 2, sm: 2, xl: 3 }} spacing="sm">
             {generations[gen]?.map((mount) => {
               const done = inventory[mount.id]?.done ?? false;
+              // Sur téléphone, toute la carte coche / décoche « Fait » (la case reste visible comme repère).
+              const mobileCardProps = isMobile
+                ? {
+                    role: 'checkbox',
+                    'aria-checked': done,
+                    'aria-label': `${mount.name} : fait`,
+                    tabIndex: 0,
+                    onClick: () => setDone(mount.id, !done),
+                    onKeyDown: (e: KeyboardEvent) => {
+                      if (e.key === ' ' || e.key === 'Enter') {
+                        e.preventDefault();
+                        setDone(mount.id, !done);
+                      }
+                    },
+                  }
+                : {};
               return (
                 <Paper
                   key={mount.id}
                   withBorder
-                  p="sm"
+                  p={isMobile ? 'xs' : 'sm'}
                   radius="md"
                   bg={done ? 'green.0' : 'white'}
-                  style={{ borderColor: done ? 'var(--mantine-color-green-4)' : undefined, opacity: done ? 0.8 : 1, position: 'relative' }}
+                  style={{
+                    borderColor: done ? 'var(--mantine-color-green-4)' : undefined,
+                    opacity: done ? 0.8 : 1,
+                    position: 'relative',
+                    ...(isMobile && { cursor: 'pointer', userSelect: 'none' as const, WebkitTapHighlightColor: 'transparent' }),
+                  }}
+                  {...mobileCardProps}
                 >
                   <Checkbox
                     label="Fait"
@@ -132,16 +159,20 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
                     color="green"
                     checked={done}
                     onChange={(e) => setDone(mount.id, e.currentTarget.checked)}
-                    style={{ position: 'absolute', top: 8, right: 8 }}
+                    tabIndex={isMobile ? -1 : undefined}
+                    aria-hidden={isMobile || undefined}
+                    style={isMobile
+                      ? { position: 'absolute', top: 6, right: 6, pointerEvents: 'none' }
+                      : { position: 'absolute', top: 8, right: 8 }}
                   />
-                  <Stack gap="sm" align="center" py="xs">
+                  <Stack gap={isMobile ? 4 : 'sm'} align="center" py={isMobile ? 0 : 'xs'}>
                     {/* Sprite */}
                     {mount.sprite && (
                       <Image
                         src={mount.sprite}
                         alt={mount.name}
-                        w={60}
-                        h={60}
+                        w={isMobile ? 40 : 60}
+                        h={isMobile ? 40 : 60}
                         fit="contain"
                         loading="lazy"
                         style={{ imageRendering: 'pixelated' }}
@@ -149,32 +180,38 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
                     )}
 
                     {/* Name */}
-                    <Text fw={600} size="sm" c="dark" ta="center">{mount.name}</Text>
+                    <Text fw={600} size="sm" c="dark" ta="center" lh={isMobile ? 1.25 : undefined}>{mount.name}</Text>
 
                     {/* Parents */}
                     {mount.parents && mount.parents.length > 0 ? (
-                      <Stack gap={6} align="center" w="100%">
-                        <Text size="xs" tt="uppercase" fw={700} c="dimmed" lts={1}>Parents requis</Text>
+                      <Stack gap={isMobile ? 2 : 6} align="center" w="100%">
+                        <Text size={isMobile ? '10px' : 'xs'} tt="uppercase" fw={700} c="dimmed" lts={1}>Parents requis</Text>
                         {(expandedParents.has(mount.id) ? mount.parents : mount.parents.slice(0, 1)).map(([parentA, parentB], i) => {
                           const mA = getMount(parentA);
                           const mB = getMount(parentB);
+                          const parentSprite = isMobile ? 18 : 24;
                           return (
-                            <Group key={i} gap={4} justify="center" wrap="wrap">
-                              <Group gap={4} wrap="nowrap">
-                                {mA?.sprite && <Image src={mA.sprite} alt={mA.name} w={24} h={24} fit="contain" loading="lazy" style={{ imageRendering: 'pixelated', flexShrink: 0 }} />}
-                                <Text size="xs" c="dark">{getMountName(parentA)}</Text>
+                            <Group key={i} gap={isMobile ? 2 : 4} justify="center" wrap="wrap">
+                              <Group gap={isMobile ? 2 : 4} wrap="nowrap">
+                                {mA?.sprite && <Image src={mA.sprite} alt={mA.name} w={parentSprite} h={parentSprite} fit="contain" loading="lazy" style={{ imageRendering: 'pixelated', flexShrink: 0 }} />}
+                                <Text size="xs" c="dark" lh={isMobile ? 1.2 : undefined}>{getMountName(parentA)}</Text>
                               </Group>
                               <Text size="xs" c="dimmed">+</Text>
-                              <Group gap={4} wrap="nowrap">
-                                {mB?.sprite && <Image src={mB.sprite} alt={mB.name} w={24} h={24} fit="contain" loading="lazy" style={{ imageRendering: 'pixelated', flexShrink: 0 }} />}
-                                <Text size="xs" c="dark">{getMountName(parentB)}</Text>
+                              <Group gap={isMobile ? 2 : 4} wrap="nowrap">
+                                {mB?.sprite && <Image src={mB.sprite} alt={mB.name} w={parentSprite} h={parentSprite} fit="contain" loading="lazy" style={{ imageRendering: 'pixelated', flexShrink: 0 }} />}
+                                <Text size="xs" c="dark" lh={isMobile ? 1.2 : undefined}>{getMountName(parentB)}</Text>
                               </Group>
                             </Group>
                           );
                         })}
                         {mount.parents.length > 1 && (
                           <UnstyledButton
-                            onClick={() => toggleParents(mount.id)}
+                            onClick={(e) => {
+                              // Ne coche pas la carte en dépliant les combinaisons (téléphone).
+                              e.stopPropagation();
+                              toggleParents(mount.id);
+                            }}
+                            onKeyDown={(e) => e.stopPropagation()}
                             px={8}
                             py={2}
                             bg="gray.1"
