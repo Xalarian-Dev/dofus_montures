@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { notifications } from '@mantine/notifications';
+import { isAuthSessionMissingError } from '@supabase/supabase-js';
 import { BreedingInventory, MountCategory } from '../types/mount';
 import { supabase } from '@/lib/supabase';
 
@@ -28,9 +30,32 @@ interface BreedingState {
   clear: () => void;
 }
 
+/** Prévient le joueur qu'une modification n'a pas été enregistrée (un seul message à la fois). */
+function notifySaveError() {
+  notifications.show({
+    id: 'breeding-save-error',
+    title: 'Enregistrement impossible',
+    message: 'Votre modification n\'a pas été enregistrée. Vérifiez votre connexion et réessayez.',
+    color: 'red',
+  });
+}
+
+/**
+ * Joueur connecté : son identifiant, `null` si personne n'est connecté (rien à enregistrer),
+ * ou `undefined` si la vérification elle-même a échoué (réseau coupé) : c'est alors un échec.
+ */
+async function getUserId(): Promise<string | null | undefined> {
+  const { data, error } = await supabase.auth.getUser();
+  if (data.user) return data.user.id;
+  return error && !isAuthSessionMissingError(error) ? undefined : null;
+}
+
+/** Dernier état de chaque monture confirmé par la base, pour revenir en arrière si un enregistrement échoue. */
+const savedInventory = new Map<string, BreedingInventory[string]>();
+
 async function upsertToSupabase(userId: string, mountId: string, entry: BreedingInventory[string]) {
   const e = entry ?? {};
-  await supabase.from('breeding_inventory').upsert({
+  const { error } = await supabase.from('breeding_inventory').upsert({
     user_id: userId,
     mount_id: mountId,
     male_count: e.maleCount ?? 0,
@@ -42,6 +67,7 @@ async function upsertToSupabase(userId: string, mountId: string, entry: Breeding
     step_female_count: e.stepFemaleCount ?? 0,
     updated_at: new Date().toISOString(),
   }, { onConflict: 'user_id,mount_id' });
+  return error;
 }
 
 // Per-mount debounce: batches rapid changes into a single DB write.
@@ -59,10 +85,26 @@ function scheduleDebouncedUpsert(mountId: string) {
 async function flushMount(mountId: string) {
   pendingTimers.delete(mountId);
   dirtyMounts.delete(mountId);
-  const { data } = await supabase.auth.getUser();
-  if (!data.user) return;
+  const userId = await getUserId();
+  if (userId === null) return;
   const entry = useBreedingStore.getState().inventory[mountId];
-  await upsertToSupabase(data.user.id, mountId, entry);
+  const error = userId === undefined ? true : await upsertToSupabase(userId, mountId, entry);
+  if (!error) {
+    savedInventory.set(mountId, entry);
+    return;
+  }
+  notifySaveError();
+  // Une modification plus récente de cette monture est déjà en attente : elle sera enregistrée
+  // (ou signalée) à son tour, on ne l'efface pas.
+  if (pendingTimers.has(mountId)) return;
+  // Sinon, on remet l'écran dans l'état réel (le dernier état enregistré en base).
+  useBreedingStore.setState((state) => {
+    const inventory = { ...state.inventory };
+    const saved = savedInventory.get(mountId);
+    if (saved) inventory[mountId] = saved;
+    else delete inventory[mountId];
+    return { inventory };
+  });
 }
 
 /** Flush all pending debounced writes immediately. */
@@ -81,6 +123,12 @@ function cancelAllPending() {
   for (const timer of pendingTimers.values()) clearTimeout(timer);
   pendingTimers.clear();
   dirtyMounts.clear();
+}
+
+/** Test uniquement : annule les écritures en attente et oublie l'état enregistré. */
+export function resetPendingForTests() {
+  cancelAllPending();
+  savedInventory.clear();
 }
 
 // Flush on page unload so no data is lost.
@@ -128,17 +176,22 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
         };
       });
     apply(wanted);
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) return;
-    const { error } = wanted
+    const userId = await getUserId();
+    if (userId === null) return;
+    const { error } = userId === undefined
+      ? { error: true }
+      : wanted
       ? await supabase.from('trade_wanted').upsert(
-          { user_id: data.user.id, mount_id: mountId, gender },
+          { user_id: userId, mount_id: mountId, gender },
           { onConflict: 'user_id,mount_id,gender' }
         )
       : await supabase.from('trade_wanted').delete()
-          .eq('user_id', data.user.id).eq('mount_id', mountId).eq('gender', gender);
+          .eq('user_id', userId).eq('mount_id', mountId).eq('gender', gender);
     // Enregistrement échoué : on remet l'écran dans l'état réel plutôt que d'afficher un faux succès.
-    if (error) apply(!wanted);
+    if (error) {
+      apply(!wanted);
+      notifySaveError();
+    }
   },
 
   setDone: (mountId, done) => {
@@ -206,30 +259,48 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
       delete next[category];
       return { objectives: next };
     });
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) return;
-    const { error } = await supabase.from('user_objectives').delete().eq('user_id', data.user.id).eq('category', category);
+    const userId = await getUserId();
+    if (userId === null) return;
+    const { error } = userId === undefined
+      ? { error: true }
+      : await supabase.from('user_objectives').delete().eq('user_id', userId).eq('category', category);
     // Suppression refusée : on remet l'objectif à l'écran plutôt que d'afficher un faux succès.
-    if (error && previous) set((state) => ({ objectives: { ...state.objectives, [category]: previous } }));
+    if (error) {
+      notifySaveError();
+      if (previous) set((state) => ({ objectives: { ...state.objectives, [category]: previous } }));
+    }
   },
 
   setObjective: async (category, targetId, targetType) => {
+    const previous = get().objectives[category];
     set((state) => ({
       objectives: {
         ...state.objectives,
         [category]: { targetId, targetType, allowCloning: state.allowCloningByCategory[category] ?? state.objectives[category]?.allowCloning ?? false },
       },
     }));
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) return;
+    const userId = await getUserId();
+    if (userId === null) return;
     const allowCloning = get().objectives[category]?.allowCloning ?? false;
-    await supabase.from('user_objectives').upsert(
-      { user_id: data.user.id, category, target_id: targetId, target_type: targetType, allow_cloning: allowCloning, updated_at: new Date().toISOString() },
+    const { error } = userId === undefined ? { error: true } : await supabase.from('user_objectives').upsert(
+      { user_id: userId, category, target_id: targetId, target_type: targetType, allow_cloning: allowCloning, updated_at: new Date().toISOString() },
       { onConflict: 'user_id,category' }
     );
+    // Enregistrement échoué : on remet l'objectif précédent (ou aucun) à l'écran.
+    if (error) {
+      notifySaveError();
+      set((state) => {
+        const next = { ...state.objectives };
+        if (previous) next[category] = previous;
+        else delete next[category];
+        return { objectives: next };
+      });
+    }
   },
 
   setAllowCloning: async (category, allowCloning) => {
+    const previousByCategory = get().allowCloningByCategory[category];
+    const previousObjective = get().objectives[category];
     set((state) => {
       const current = state.objectives[category];
       return {
@@ -237,12 +308,28 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
         objectives: current ? { ...state.objectives, [category]: { ...current, allowCloning } } : state.objectives,
       };
     });
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) return;
-    await supabase.from('user_objectives')
+    const userId = await getUserId();
+    if (userId === null) return;
+    const { error } = userId === undefined ? { error: true } : await supabase.from('user_objectives')
       .update({ allow_cloning: allowCloning, updated_at: new Date().toISOString() })
-      .eq('user_id', data.user.id)
+      .eq('user_id', userId)
       .eq('category', category);
+    // Enregistrement échoué : on remet l'option « clonage » dans son état précédent.
+    if (error) {
+      notifySaveError();
+      set((state) => {
+        const current = state.objectives[category];
+        const byCategory = { ...state.allowCloningByCategory };
+        if (previousByCategory === undefined) delete byCategory[category];
+        else byCategory[category] = previousByCategory;
+        return {
+          allowCloningByCategory: byCategory,
+          objectives: current && previousObjective
+            ? { ...state.objectives, [category]: { ...current, allowCloning: previousObjective.allowCloning } }
+            : state.objectives,
+        };
+      });
+    }
   },
 
   loadFromSupabase: async (userId) => {
@@ -264,6 +351,7 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
 
     if (inventoryRes.data) {
       const inventory: BreedingInventory = {};
+      savedInventory.clear();
       for (const row of inventoryRes.data) {
         inventory[row.mount_id] = {
           maleCount: row.male_count,
@@ -274,6 +362,7 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
           stepMaleCount: row.step_male_count ?? 0,
           stepFemaleCount: row.step_female_count ?? 0,
         };
+        savedInventory.set(row.mount_id, inventory[row.mount_id]);
       }
       set({ inventory });
     }
@@ -304,8 +393,12 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
       await get().loadFromSupabase(userId);
       return;
     }
+    savedInventory.clear();
     set({ inventory: {}, objectives: {}, allowCloningByCategory: {}, wantedMounts: {} });
   },
 
-  clear: () => set({ inventory: {}, objectives: {}, allowCloningByCategory: {}, wantedMounts: {} }),
+  clear: () => {
+    savedInventory.clear();
+    set({ inventory: {}, objectives: {}, allowCloningByCategory: {}, wantedMounts: {} });
+  },
 }));
