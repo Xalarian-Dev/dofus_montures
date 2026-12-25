@@ -1,6 +1,6 @@
 import { Stack, Group, Text, Badge, Paper, SimpleGrid, Image, Divider, List, Collapse, UnstyledButton, Checkbox, Tooltip, useMantineTheme } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
-import { useState, type KeyboardEvent } from 'react';
+import { useState, type MouseEvent } from 'react';
 
 import { GenerationAchievement, MountSpecies } from '@/types/mount';
 import { useBreedingStore } from '@/store/useBreedingStore';
@@ -122,22 +122,6 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
           <SimpleGrid cols={{ base: 2, sm: 2, xl: 3 }} spacing="sm">
             {generations[gen]?.map((mount) => {
               const done = inventory[mount.id]?.done ?? false;
-              // Sur téléphone, toute la carte coche / décoche « Fait » (la case reste visible comme repère).
-              const mobileCardProps = isMobile
-                ? {
-                    role: 'checkbox',
-                    'aria-checked': done,
-                    'aria-label': `${mount.name} : fait`,
-                    tabIndex: 0,
-                    onClick: () => setDone(mount.id, !done),
-                    onKeyDown: (e: KeyboardEvent) => {
-                      if (e.key === ' ' || e.key === 'Enter') {
-                        e.preventDefault();
-                        setDone(mount.id, !done);
-                      }
-                    },
-                  }
-                : {};
               return (
                 <Paper
                   key={mount.id}
@@ -149,9 +133,10 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
                     borderColor: done ? 'var(--mantine-color-green-4)' : undefined,
                     opacity: done ? 0.8 : 1,
                     position: 'relative',
-                    ...(isMobile && { cursor: 'pointer', userSelect: 'none' as const, WebkitTapHighlightColor: 'transparent' }),
+                    ...(isMobile && { cursor: 'pointer', WebkitTapHighlightColor: 'transparent' }),
                   }}
-                  {...mobileCardProps}
+                  // Sur téléphone, toute la carte coche / décoche « Fait », en plus de la case elle-même.
+                  onClick={isMobile ? () => setDone(mount.id, !done) : undefined}
                 >
                   <Checkbox
                     label="Fait"
@@ -159,11 +144,9 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
                     color="green"
                     checked={done}
                     onChange={(e) => setDone(mount.id, e.currentTarget.checked)}
-                    tabIndex={isMobile ? -1 : undefined}
-                    aria-hidden={isMobile || undefined}
-                    style={isMobile
-                      ? { position: 'absolute', top: 6, right: 6, pointerEvents: 'none' }
-                      : { position: 'absolute', top: 8, right: 8 }}
+                    // La case gère son propre clic : sans cela, la carte basculerait une seconde fois.
+                    wrapperProps={{ onClick: (e: MouseEvent) => e.stopPropagation() }}
+                    style={{ position: 'absolute', top: isMobile ? 6 : 8, right: isMobile ? 6 : 8 }}
                   />
                   <Stack gap={isMobile ? 4 : 'sm'} align="center" py={isMobile ? 0 : 'xs'}>
                     {/* Sprite */}
@@ -211,7 +194,6 @@ export function ResumeTab({ mounts, achievements, metaAchievement }: ResumeTabPr
                               e.stopPropagation();
                               toggleParents(mount.id);
                             }}
-                            onKeyDown={(e) => e.stopPropagation()}
                             px={8}
                             py={2}
                             bg="gray.1"
