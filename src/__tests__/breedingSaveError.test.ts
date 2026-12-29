@@ -8,9 +8,10 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/supabase', () => {
-  const result = () => Promise.resolve({ data: null, error: db.writeError });
+  const result = () => Promise.resolve({ data: db.writeError ? null : [], error: db.writeError });
   const query = () => {
     const q: Record<string, unknown> = {};
+    q.select = () => q;
     q.upsert = () => result();
     q.update = () => q;
     q.delete = () => q;
@@ -26,12 +27,12 @@ vi.mock('@/lib/supabase', () => {
 });
 
 const show = vi.hoisted(() => vi.fn());
-vi.mock('@mantine/notifications', () => ({ notifications: { show } }));
+vi.mock('@mantine/notifications', () => ({ notifications: { show, hide: vi.fn() } }));
 
 import { useBreedingStore, flushAllPending, resetPendingForTests } from '@/store/useBreedingStore';
 
 describe("échec d'enregistrement de l'élevage", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
     db.user = { id: 'joueur-test' };
     db.authError = null;
@@ -39,6 +40,8 @@ describe("échec d'enregistrement de l'élevage", () => {
     show.mockClear();
     resetPendingForTests();
     useBreedingStore.setState({ inventory: {}, objectives: {}, allowCloningByCategory: {}, wantedMounts: {} });
+    // Un joueur connecté a toujours un inventaire chargé avant d'enregistrer (ticket #102).
+    await useBreedingStore.getState().loadFromSupabase('joueur-test');
   });
   afterEach(() => {
     vi.useRealTimers();

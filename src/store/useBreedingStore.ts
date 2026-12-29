@@ -40,6 +40,29 @@ function notifySaveError() {
   });
 }
 
+const LOAD_ERROR_ID = 'breeding-load-error';
+
+/** Prévient le joueur que ses données n'ont pas pu être chargées (un seul message, même si deux chargements échouent). */
+function notifyLoadError() {
+  notifications.show({
+    id: LOAD_ERROR_ID,
+    title: 'Chargement impossible',
+    message: 'Vos données n\'ont pas pu être chargées. Vérifiez votre connexion et rechargez la page avant de modifier votre inventaire.',
+    color: 'red',
+    autoClose: false,
+  });
+}
+
+/** Prévient le joueur qu'une modification faite avant le chargement de son inventaire est annulée. */
+function notifyNotLoaded() {
+  notifications.show({
+    id: 'breeding-not-loaded',
+    title: 'Modification annulée',
+    message: 'Votre inventaire n\'était pas encore chargé : votre modification n\'a pas été enregistrée, et vos valeurs déjà enregistrées sont conservées. Refaites-la une fois l\'inventaire affiché (rechargez la page si besoin).',
+    color: 'red',
+  });
+}
+
 /**
  * Joueur connecté : son identifiant, `null` si personne n'est connecté (rien à enregistrer),
  * ou `undefined` si la vérification elle-même a échoué (réseau coupé) : c'est alors un échec.
@@ -52,6 +75,28 @@ async function getUserId(): Promise<string | null | undefined> {
 
 /** Dernier état de chaque monture confirmé par la base, pour revenir en arrière si un enregistrement échoue. */
 const savedInventory = new Map<string, BreedingInventory[string]>();
+
+/**
+ * Joueur dont l'inventaire a été chargé avec succès. Tant que ce n'est pas le joueur connecté, on n'écrit
+ * rien : l'écran ne reflète pas la base, et chaque écriture remplace la ligne complète de la monture.
+ */
+let loadedUserId: string | null = null;
+
+/** Augmente quand l'écran est vidé : un chargement lancé avant ne doit plus s'appliquer. */
+let loadEpoch = 0;
+
+/** Écritures en cours par monture, et ordre des écritures réussies (pour ne pas les annuler au rechargement). */
+const writesInFlight = new Map<string, number>();
+const savedAt = new Map<string, number>();
+let saveCounter = 0;
+
+/** Oublie tout ce que l'on sait de la base (déconnexion, tests). */
+function forgetSavedState() {
+  savedInventory.clear();
+  savedAt.clear();
+  loadedUserId = null;
+  loadEpoch++;
+}
 
 async function upsertToSupabase(userId: string, mountId: string, entry: BreedingInventory[string]) {
   const e = entry ?? {};
@@ -85,15 +130,32 @@ function scheduleDebouncedUpsert(mountId: string) {
 async function flushMount(mountId: string) {
   pendingTimers.delete(mountId);
   dirtyMounts.delete(mountId);
-  const userId = await getUserId();
-  if (userId === null) return;
-  const entry = useBreedingStore.getState().inventory[mountId];
-  const error = userId === undefined ? true : await upsertToSupabase(userId, mountId, entry);
-  if (!error) {
-    savedInventory.set(mountId, entry);
-    return;
+  const loadedAtStart = loadedUserId;
+  writesInFlight.set(mountId, (writesInFlight.get(mountId) ?? 0) + 1);
+  try {
+    const userId = await getUserId();
+    if (userId === null) return;
+    if (userId !== undefined && (loadedUserId !== userId || loadedAtStart !== userId)) {
+      // Modification faite sur un inventaire non chargé : l'écrire effacerait les vraies valeurs.
+      notifyNotLoaded();
+    } else {
+      const entry = useBreedingStore.getState().inventory[mountId];
+      const error = userId === undefined ? true : await upsertToSupabase(userId, mountId, entry);
+      if (!error) {
+        // Déconnexion ou changement de compte pendant l'écriture : cet état n'est plus celui à l'écran.
+        if (loadedUserId === userId) {
+          savedInventory.set(mountId, entry);
+          savedAt.set(mountId, ++saveCounter);
+        }
+        return;
+      }
+      notifySaveError();
+    }
+  } finally {
+    const remaining = (writesInFlight.get(mountId) ?? 1) - 1;
+    if (remaining > 0) writesInFlight.set(mountId, remaining);
+    else writesInFlight.delete(mountId);
   }
-  notifySaveError();
   // Une modification plus récente de cette monture est déjà en attente : elle sera enregistrée
   // (ou signalée) à son tour, on ne l'efface pas.
   if (pendingTimers.has(mountId)) return;
@@ -128,7 +190,7 @@ function cancelAllPending() {
 /** Test uniquement : annule les écritures en attente et oublie l'état enregistré. */
 export function resetPendingForTests() {
   cancelAllPending();
-  savedInventory.clear();
+  forgetSavedState();
 }
 
 // Flush on page unload so no data is lost.
@@ -333,11 +395,24 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
   },
 
   loadFromSupabase: async (userId) => {
+    const epoch = loadEpoch;
+    const savesBefore = saveCounter;
     const [inventoryRes, objectivesRes, wantedRes] = await Promise.all([
       supabase.from('breeding_inventory').select('mount_id, male_count, female_count, done, step_done, step_count, step_male_count, step_female_count').eq('user_id', userId),
       supabase.from('user_objectives').select('category, target_id, target_type, allow_cloning').eq('user_id', userId),
       supabase.from('trade_wanted').select('mount_id, gender').eq('user_id', userId),
     ]);
+
+    // L'écran a été vidé entre-temps (déconnexion, remise à zéro) : ces données ne sont plus à afficher.
+    if (epoch !== loadEpoch) return;
+
+    const alreadyLoaded = loadedUserId === userId;
+    if (inventoryRes.error || objectivesRes.error || wantedRes.error) {
+      // Simple rechargement raté : les valeurs à l'écran restent bonnes, le joueur n'a rien à faire.
+      if (!alreadyLoaded) notifyLoadError();
+    } else {
+      notifications.hide(LOAD_ERROR_ID);
+    }
 
     if (wantedRes.data) {
       const wantedMounts: Record<string, { male: boolean; female: boolean }> = {};
@@ -350,7 +425,13 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
     }
 
     if (inventoryRes.data) {
+      // Clics faits avant le premier chargement : ils partaient d'un inventaire vide, on les annule en le disant.
+      if (!alreadyLoaded && pendingTimers.size > 0) {
+        cancelAllPending();
+        notifyNotLoaded();
+      }
       const inventory: BreedingInventory = {};
+      const previousSaved = new Map(savedInventory);
       savedInventory.clear();
       for (const row of inventoryRes.data) {
         inventory[row.mount_id] = {
@@ -364,6 +445,22 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
         };
         savedInventory.set(row.mount_id, inventory[row.mount_id]);
       }
+      if (alreadyLoaded) {
+        const current = get().inventory;
+        // Écrites pendant ce chargement : la réponse reçue peut être plus ancienne que l'écriture.
+        for (const [mountId, at] of savedAt) {
+          const saved = previousSaved.get(mountId);
+          if (at > savesBefore && saved) {
+            savedInventory.set(mountId, saved);
+            inventory[mountId] = saved;
+          }
+        }
+        // Encore à enregistrer, ou en cours d'écriture : on garde la saisie du joueur.
+        for (const mountId of [...pendingTimers.keys(), ...writesInFlight.keys()]) {
+          if (current[mountId]) inventory[mountId] = current[mountId];
+        }
+      }
+      loadedUserId = userId;
       set({ inventory });
     }
 
@@ -393,12 +490,14 @@ export const useBreedingStore = create<BreedingState>()((set, get) => ({
       await get().loadFromSupabase(userId);
       return;
     }
-    savedInventory.clear();
+    forgetSavedState();
+    // Tout vient d'être effacé en base : l'inventaire vide affiché est bien l'état réel.
+    loadedUserId = userId;
     set({ inventory: {}, objectives: {}, allowCloningByCategory: {}, wantedMounts: {} });
   },
 
   clear: () => {
-    savedInventory.clear();
+    forgetSavedState();
     set({ inventory: {}, objectives: {}, allowCloningByCategory: {}, wantedMounts: {} });
   },
 }));
